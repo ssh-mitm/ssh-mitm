@@ -3,11 +3,13 @@ import contextlib
 import logging
 import socket
 import threading
+import time
 import zlib
 from collections import defaultdict
 from typing import cast
 
 try:
+    from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers.aead import AESOCB3
 except ImportError as e:
     _MSG = (
@@ -21,6 +23,13 @@ from sshmitm.colors import Colors
 from sshmitm.plugins.ssh.terminallogs import TerminalLogFormat
 from sshmitm.session import Session
 from sshmitm.utils import format_hex
+
+# Upper bound for paired client addresses; new addresses are refused when full.
+MAX_PAIRS = 64
+# Pairs (and their pending fragments) unused for this many seconds are removed.
+PAIR_IDLE_TIMEOUT = 300.0
+# Upper bound for incomplete fragment reassemblies kept in memory.
+MAX_PENDING_FRAGMENTS = 256
 
 
 class MonitorServer:
@@ -223,6 +232,11 @@ class UdpProxy:
         self.target_port = target_port
         self.buf_size = buf_size
         self.pair_list: list[list[tuple[str, int]]] = []
+        # Client address → monotonic time of the last packet seen for it.
+        self._pair_seen: dict[tuple[str, int], float] = {}
+        # Server-side destinations ever handed out. Kept after pairs expire, so a
+        # packet from the mosh-server is never mistaken for a new client.
+        self._server_addrs: set[tuple[str, int]] = set()
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.socket.bind((self.listen_ip, self.listen_port))
         # Key: (src_addr, fragment_id_int) → {fragment_num: payload_bytes}
@@ -272,26 +286,65 @@ class UdpProxy:
         timed_thread.daemon = True
         timed_thread.start()
 
-    def check_pairing(self, addr: tuple[str, int]) -> tuple[str, int]:
+    def check_pairing(self, addr: tuple[str, int]) -> tuple[str, int] | None:
         """
         Get the destination address to forward incoming messages to.
 
+        Expired pairs are removed first. Returns None if addr is unknown and cannot
+        be paired (pair table full, or addr is a known mosh-server address), so
+        that the datagram is dropped.
+
         :param addr: Address of incoming message
-        :return: Destination address
+        :return: Destination address, or None if no pair can be created
         """
+        now = time.monotonic()
+        self._prune_pairs(now)
         for pair_entry in self.pair_list:
             if addr == pair_entry[0]:
+                self._pair_seen[pair_entry[0]] = now
                 return pair_entry[1]
             if addr == pair_entry[1]:
+                self._pair_seen[pair_entry[0]] = now
                 return pair_entry[0]
-        new_port = len(self.pair_list) + self.target_port
-        destination_addr = (self.target_ip, new_port)
+        if addr in self._server_addrs or len(self.pair_list) >= MAX_PAIRS:
+            return None
+        destination_addr = (self.target_ip, self.target_port + self._free_pair_offset())
+        self._server_addrs.add(destination_addr)
         self.pair_list.append([addr, destination_addr])
+        self._pair_seen[addr] = now
         return destination_addr
 
     def _is_client(self, addr: tuple[str, int]) -> bool:
         """Return True if addr is a client (not the MOSH server)."""
         return all(addr != pair[1] for pair in self.pair_list)
+
+    def _free_pair_offset(self) -> int:
+        """Return the smallest offset from target_port whose port is not used by a pair."""
+        used = {pair[1][1] for pair in self.pair_list}
+        offset = 0
+        while self.target_port + offset in used:
+            offset += 1
+        return offset
+
+    def _drop_fragments(self, key: tuple[tuple[str, int], int]) -> None:
+        """Forget an incomplete reassembly."""
+        self._fragments.pop(key, None)
+        self._fragment_finals.pop(key, None)
+
+    def _prune_pairs(self, now: float) -> None:
+        """Remove pairs idle for longer than PAIR_IDLE_TIMEOUT, with their fragments."""
+        expired = {
+            pair[0]
+            for pair in self.pair_list
+            if now - self._pair_seen.get(pair[0], now) > PAIR_IDLE_TIMEOUT
+        }
+        if not expired:
+            return
+        self.pair_list[:] = [pair for pair in self.pair_list if pair[0] not in expired]
+        for addr in expired:
+            self._pair_seen.pop(addr, None)
+        for key in [key for key in self._fragments if key[0] in expired]:
+            self._drop_fragments(key)
 
     def _handle_fragment(
         self,
@@ -307,6 +360,10 @@ class UdpProxy:
         frag_num = frag_num_raw & 0x7FFF
 
         key = (src_addr, frag_id)
+        if key not in self._fragments:
+            # Evict the oldest incomplete reassembly instead of growing without bound.
+            while len(self._fragments) >= MAX_PENDING_FRAGMENTS:
+                self._drop_fragments(next(iter(self._fragments)))
         self._fragments[key][frag_num] = payload
 
         if is_final:
@@ -332,12 +389,20 @@ class UdpProxy:
         """
         data, addr = self.socket.recvfrom(buff_size)
         if addr and data:
-            destination_addr = self.check_pairing(addr)
-
             nonce = b"\x00\x00\x00\x00" + data[:8]
             message = data[8:]
             aesocb = AESOCB3(self.key)
-            dec_message = aesocb.decrypt(nonce, message, None)
+            try:
+                dec_message = aesocb.decrypt(nonce, message, None)
+            except InvalidTag:
+                # Unauthenticated datagram: drop it before any pair_list entry is created.
+                logging.debug("Dropping MOSH datagram with invalid tag from %s", addr)
+                return
+            # Only authenticated senders get paired (no state growth from forged packets).
+            destination_addr = self.check_pairing(addr)
+            if destination_addr is None:
+                logging.debug("Dropping MOSH datagram from %s: pair table full", addr)
+                return
 
             timestamp = dec_message[:2]
             timestamp_reply = dec_message[2:4]
